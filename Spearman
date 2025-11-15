@@ -1,0 +1,429 @@
+
+library(terra)
+library(sf)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+library(psych)
+library(exactextractr)
+library(RColorBrewer)
+library(ggspatial)
+library(rnaturalearth)
+library(tidyr)
+
+
+study_years <- c(2000, 2005, 2010, 2015, 2020, 2024)
+
+
+data_dir <- "H:/result/functions/" 
+study_area_path <- "H:/tongliao2024/yjq.shp/tongliao.shp" 
+
+
+service_names <- c(
+  "NPP" = "1",    
+  "Biodiv" = "2", 
+  "Carbon" = "3", 
+  "Water" = "4",  
+  "Soil" = "5"    
+)
+
+
+service_names_rev <- setNames(names(service_names), unlist(service_names))
+
+
+load_real_data <- function(data_dir, study_years, service_names) {
+ 
+  if (!dir.exists(data_dir)) {
+    stop(paste("The data directory does not exist:", data_dir))
+  }
+  
+  
+  all_files <- list.files(data_dir, pattern = "\\.tif$", full.names = TRUE)
+  if (length(all_files) == 0) {
+    stop(paste("No TIFF files were found in the directory:", data_dir))
+  }
+  print(paste("find", length(all_files), "A raster file"))
+  
+  es_list <- list()
+  
+
+  if (!file.exists(study_area_path)) {
+    stop(paste("The research area file does not exist:", study_area_path))
+  }
+  
+  country <- st_read(study_area_path) %>% 
+    st_make_valid() %>%
+    st_union() %>%
+    st_buffer(0.001)
+  
+  target_crs <- st_crs(country)
+  country_vect <- vect(country)
+  country_ext <- ext(country_vect)
+  
+  
+  template_file <- NULL
+  
+  
+  for (yr in study_years) {
+    for (sv in names(service_names)) {
+      fpath <- file.path(data_dir, paste0(yr, "_", service_names[sv], ".tif"))
+      if (file.exists(fpath)) {
+        print(paste("Find template file:", fpath))
+        template_file <- fpath
+        break
+      }
+    }
+    if (!is.null(template_file)) break
+  }
+  
+ 
+  if (is.null(template_file)) {
+    print("Attempt to replace file naming conventions...")
+    
+ 
+    for (yr in study_years) {
+      for (sv in names(service_names)) {
+        fpath <- file.path(data_dir, paste0(service_names[sv], "_", yr, ".tif"))
+        if (file.exists(fpath)) {
+          print(paste("Find template file:", fpath))
+          template_file <- fpath
+          break
+        }
+      }
+      if (!is.null(template_file)) break
+    }
+  }
+  
+  
+  if (is.null(template_file)) {
+    print("Try using any available raster file as a template...")
+    tryCatch({
+      template_file <- all_files[1]
+      print(paste("Use the first found file as a template:", template_file))
+    }, error = function(e) {
+      stop("Unable to find a valid template grid file, and there are no available TIFF files in the directory")
+    })
+  }
+  
+  
+  r_template <- rast(template_file)
+  if (!identical(crs(r_template), target_crs$wkt)) {
+    r_template <- project(r_template, target_crs$wkt)
+  }
+  
+  unified_template <- rast(
+    extent = country_ext, 
+    crs = target_crs$wkt,
+    resolution = res(r_template)
+  ) %>% extend(country_ext)
+  
+ 
+  for (year in study_years) {
+    year_stack <- list()
+    
+    for (service in names(service_names)) {
+    
+      file_path <- file.path(data_dir, paste0(year, "_", service_names[service], ".tif"))
+      
+     
+      if (!file.exists(file_path)) {
+        file_path <- file.path(data_dir, paste0(service_names[service], "_", year, ".tif"))
+      }
+      
+      if (file.exists(file_path)) {
+        r <- tryCatch({
+          r <- rast(file_path)
+      
+          layer_name <- tools::file_path_sans_ext(basename(file_path))
+          names(r) <- layer_name
+          
+          
+          if (!identical(crs(r), target_crs$wkt)) {
+            r <- project(r, unified_template, method = "bilinear")
+          }
+          
+          
+          r <- resample(r, unified_template, method = "bilinear") %>%
+            crop(country_vect) %>% 
+            mask(country_vect)
+          
+          if (all(is.na(values(r)))) {
+            warning(paste("All files are NA values:", file_path))
+            NULL
+          } else r
+        }, error = function(e) {
+          warning(paste("handle errors:", file_path, "->", e$message))
+          NULL
+        })
+        if (!is.null(r)) year_stack[[service]] <- r
+      } else {
+        warning(paste("File does not exist:", file_path))
+      }
+    }
+    
+    if (length(year_stack) > 0) {
+      year_stack <- rast(year_stack)
+      es_list[[as.character(year)]] <- year_stack
+    }
+  }
+  
+  if (length(es_list) == 0) stop("No valid raster data loaded")
+  es_stack_all <- rast(es_list)
+  print(paste("Load Layer:", paste(names(es_stack_all), collapse = ", ")))
+  
+  return(list(es_data = es_stack_all, country = country))
+}
+
+compute_pair_correlation <- function(es_data, service1, service2) {
+  layer_names <- names(es_data)
+  
+  service1_code <- service_names[[service1]]
+  service2_code <- service_names[[service2]]
+  
+  
+  s1_pattern <- paste0("^(\\d{4}_", service1_code, "|", service1_code, "_\\d{4})$")
+  s2_pattern <- paste0("^(\\d{4}_", service2_code, "|", service2_code, "_\\d{4})$")
+  
+  s1_indices <- grep(s1_pattern, layer_names)
+  s2_indices <- grep(s2_pattern, layer_names)
+  
+  if (length(s1_indices) == 0 || length(s2_indices) == 0) {
+    message("Available Layers: ", paste(layer_names, collapse = ", "))
+    stop(paste(service1, "-", service2, "Layer matching failed"))
+  }
+  
+
+  extract_year <- function(names) {
+    years <- numeric(length(names))
+    for (i in seq_along(names)) {
+      name <- names[i]
+   
+      year_match <- regexpr("^(\\d{4})_", name)
+      if (year_match != -1) {
+        years[i] <- as.numeric(regmatches(name, year_match, invert = TRUE)[[1]][1])
+      } else {
+      
+        year_match <- regexpr("_(\\d{4})$", name)
+        if (year_match != -1) {
+          years[i] <- as.numeric(regmatches(name, year_match, invert = TRUE)[[1]][2])
+        } else {
+          years[i] <- NA
+        }
+      }
+    }
+    return(years)
+  }
+  
+  s1_years <- extract_year(layer_names[s1_indices])
+  s2_years <- extract_year(layer_names[s2_indices])
+  
+ 
+  valid_s1 <- !is.na(s1_years)
+  valid_s2 <- !is.na(s2_years)
+  
+  if (sum(valid_s1) == 0 || sum(valid_s2) == 0) {
+    stop(paste("Unable to extract valid year from layer name:", service1, "-", service2))
+  }
+  
+  s1_indices <- s1_indices[valid_s1]
+  s1_years <- s1_years[valid_s1]
+  s2_indices <- s2_indices[valid_s2]
+  s2_years <- s2_years[valid_s2]
+  
+  common_years <- intersect(s1_years, s2_years)
+  if (length(common_years) == 0) stop("No common year data available")
+  
+  
+  s1_data <- es_data[[s1_indices[order(s1_years)]]]
+  s2_data <- es_data[[s2_indices[order(s2_years)]]]
+  
+ 
+  corr_layer <- lapply(1:nlyr(s1_data), function(i) {
+    cor(s1_data[[i]], s2_data[[i]], method = "spearman", use = "pairwise.complete.obs")
+  }) %>% rast()
+  
+
+  pval_layer <- lapply(1:nlyr(s1_data), function(i) {
+    cor.test(values(s1_data[[i]]), values(s2_data[[i]]), 
+             method = "spearman", exact = FALSE)$p.value
+  }) %>% rast()
+  
+  return(list(correlation = corr_layer, pvalue = pval_layer))
+}
+
+
+compute_pair_timeseries <- function(es_data, service1, service2) {
+  layer_names <- names(es_data)
+  
+  service1_code <- service_names[[service1]]
+  service2_code <- service_names[[service2]]
+  
+  
+  s1_pattern <- paste0("^(\\d{4}_", service1_code, "|", service1_code, "_\\d{4})$")
+  s2_pattern <- paste0("^(\\d{4}_", service2_code, "|", service2_code, "_\\d{4})$")
+  
+  s1_indices <- grep(s1_pattern, layer_names)
+  s2_indices <- grep(s2_pattern, layer_names)
+  
+  if (length(s1_indices) == 0 || length(s2_indices) == 0) {
+    stop(paste(service1, "or", service2, "Layer matching failed"))
+  }
+  
+
+  s1_years <- extract_year(layer_names[s1_indices])
+  s2_years <- extract_year(layer_names[s2_indices])
+  
+ 
+  valid_s1 <- !is.na(s1_years)
+  valid_s2 <- !is.na(s2_years)
+  
+  if (sum(valid_s1) == 0 || sum(valid_s2) == 0) {
+    stop(paste("Unable to extract valid year from layer name:", service1, "或", service2))
+  }
+  
+  s1_indices <- s1_indices[valid_s1]
+  s1_years <- s1_years[valid_s1]
+  s2_indices <- s2_indices[valid_s2]
+  s2_years <- s2_years[valid_s2]
+  
+  common_years <- sort(intersect(s1_years, s2_years))
+  if (length(common_years) == 0) stop("No common year data available")
+  
+ 
+  s1_means <- global(es_data[[s1_indices[s1_years %in% common_years]]], "mean", na.rm = TRUE)$mean
+  s2_means <- global(es_data[[s2_indices[s2_years %in% common_years]]], "mean", na.rm = TRUE)$mean
+  
+ 
+  ts_data <- data.frame(
+    Year = rep(common_years, 2),
+    Value = c(s1_means, s2_means),
+    Service = rep(c(service1, service2), each = length(common_years))
+  )
+  
+  
+  safe_scale <- function(x) {
+    rng <- range(x, na.rm = TRUE)
+    if (diff(rng) == 0) return(rep(0.5, length(x)))
+    (x - rng[1]) / diff(rng)
+  }
+  
+  ts_data %>% 
+    group_by(Service) %>% 
+    mutate(Value = safe_scale(Value)) %>% 
+    ungroup()
+}
+
+
+classify_relationship <- function(corr_raster, pval_raster) {
+  rel_raster <- rast(corr_raster)
+  
+  classify_fun <- function(corr, pval) {
+    if (is.na(corr) || is.na(pval)) return(NA)
+    if (corr < 0) {
+      if (pval < 0.01) return(1)  
+      if (pval < 0.05) return(2)  
+      if (pval < 0.1)  return(3)  
+    } else if (corr > 0) {
+      if (pval < 0.01) return(7)  
+      if (pval < 0.05) return(6)  
+      if (pval < 0.1)  return(5)  
+    }
+    return(4)  
+  }
+  
+  values(rel_raster) <- mapply(classify_fun, values(corr_raster), values(pval_raster))
+  return(rel_raster)
+}
+
+
+relationship_colors <- c(
+  "1" = "#d7191c", "2" = "#fdae61", "3" = "#ffff00", 
+  "4" = "#e0e0e0", "5" = "#a6d96a", "6" = "#1a9641", "7" = "#006837"
+)
+
+create_combo_plot <- function(service1, service2, rel_raster, ts_df, country_bg, index) {
+ 
+  rel_df <- as.data.frame(rel_raster, xy = TRUE, na.rm = TRUE) %>%
+    rename(Relationship = lyr.1) %>%
+    mutate(Relationship = factor(Relationship, levels = 1:7))
+  
+  spatial_plot <- ggplot() +
+    geom_sf(data = st_as_sf(country_bg), fill = NA, color = "gray40", size = 0.3) +
+    geom_tile(data = rel_df, aes(x = x, y = y, fill = Relationship), alpha = 0.85) +
+    scale_fill_manual(values = relationship_colors, drop = FALSE) +
+    annotation_north_arrow(location = "tr", style = north_arrow_minimal()) +
+    annotation_scale(location = "br") +
+    labs(title = paste0("(", letters[index], ") ", service_names_rev[service_names[service1]], "-", 
+                        service_names_rev[service_names[service2]])) +
+    theme_void() +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+  
+  
+  ts_plot <- ggplot(ts_df, aes(x = Year, y = Value, color = Service)) +
+    geom_line(linewidth = 0.8) +
+    geom_point(size = 2) +
+    scale_color_manual(values = c("#377eb8", "#e41a1c", "#4daf4a", "#984ea3", "#ff7f00")) +
+    scale_x_continuous(breaks = study_years) +
+    labs(y = "standardized value") +
+    theme_minimal() +
+    theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  
+  spatial_plot / ts_plot + plot_layout(heights = c(2, 1))
+}
+
+
+output_dir <- "H:/result/functions/tradeoff_results"
+if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
+
+real_data <- load_real_data(data_dir, study_years, service_names)
+es_data <- real_data$es_data
+country_bg <- real_data$country
+
+
+service_pairs <- list(
+  c("NPP", "HQ"), c("NPP", "C"), c("NPP", "WY"), c("NPP", "SR"),
+  c("HQ", "C"), c("HQ", "WY"), c("HQ", "SR"),
+  c("C", "WY"), c("C", "SR"), c("WY", "SR")
+)
+
+combo_plots <- list()
+for (i in seq_along(service_pairs)) {
+  pair <- service_pairs[[i]]
+  service1 <- pair[1]; service2 <- pair[2]
+  
+  tryCatch({
+
+    corr_results <- compute_pair_correlation(es_data, service1, service2)
+    rel_raster <- classify_relationship(corr_results$correlation, corr_results$pvalue)
+    
+   
+    ts_data <- compute_pair_timeseries(es_data, service1, service2)
+    
+    
+    plot_obj <- create_combo_plot(service1, service2, rel_raster, ts_data, country_bg, i)
+    combo_plots[[i]] <- plot_obj
+    
+    
+    pair_dir <- file.path(output_dir, paste0(service1, "_", service2))
+    if (!dir.exists(pair_dir)) dir.create(pair_dir)
+    writeRaster(rel_raster, file.path(pair_dir, "relationship.tif"), overwrite = TRUE)
+    write.csv(ts_data, file.path(pair_dir, "timeseries.csv"), row.names = FALSE)
+    ggsave(file.path(pair_dir, "combo_plot.png"), plot_obj, width = 10, height = 8, dpi = 300)
+    
+  }, error = function(e) {
+    message(paste("Processing failed:", service1, "-", service2, ":", e$message))
+    combo_plots[[i]] <<- ggplot() + 
+      annotate("text", x=0.5, y=0.5, label=paste("handle errors:", service1, "-", service2)) +
+      theme_void()
+  })
+}
+
+
+final_plot <- wrap_plots(combo_plots, ncol = 2, guides = "collect") +
+  plot_annotation(title = "Spatial and temporal patterns of ecosystem service trade-offs and synergies")
+
+
+ggsave(file.path(output_dir, "final_plot.png"), final_plot, width = 16, height = 14, dpi = 600)
+print(paste("All results have been saved to:", output_dir))
