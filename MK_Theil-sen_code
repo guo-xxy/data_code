@@ -1,0 +1,70 @@
+
+[theil_sen_data, ~] = geotiffread('H:\result\MK_Theil-sen\SR\SRTL.tif');
+
+[mann_kendall_data, ~] = geotiffread('H:\result\MK_Theil-sen\SR\SRTL.tif');
+
+
+theil_sen_array = theil_sen_data(:);
+mann_kendall_array = mann_kendall_data(:);
+
+
+extremely_significant_increase = 0;
+significant_increase = 0;
+slightly_significant_increase = 0;
+non_significant_increase = 0;
+no_change = 0;
+non_significant_decrease = 0;
+slightly_significant_decrease = 0;
+significant_decrease = 0;
+extremely_significant_decrease = 0;
+
+
+n = length(theil_sen_array);
+
+
+for i = 1:n
+    if theil_sen_array(i) > 0
+        if abs(mann_kendall_array(i)) >= 2.58
+            extremely_significant_increase = extremely_significant_increase + 1;
+        elseif abs(mann_kendall_array(i)) >= 1.96
+            significant_increase = significant_increase + 1;
+        elseif abs(mann_kendall_array(i)) >= 1.645
+            slightly_significant_increase = slightly_significant_increase + 1;
+        else
+            non_significant_increase = non_significant_increase + 1;
+        end
+    elseif theil_sen_array(i) == 0
+        no_change = no_change + 1;
+    else
+        if abs(mann_kendall_array(i)) >= 2.58
+            extremely_significant_decrease = extremely_significant_decrease + 1;
+        elseif abs(mann_kendall_array(i)) >= 1.96
+            significant_decrease = significant_decrease + 1;
+        elseif abs(mann_kendall_array(i)) >= 1.645
+            slightly_significant_decrease = slightly_significant_decrease + 1;
+        else
+            non_significant_decrease = non_significant_decrease + 1;
+        end
+    end
+end
+
+
+total_samples = n;
+
+
+extremely_significant_increase_ratio = extremely_significant_increase / total_samples;
+significant_increase_ratio = significant_increase / total_samples;
+slightly_significant_increase_ratio = slightly_significant_increase / total_samples;
+non_significant_increase_ratio = non_significant_increase / total_samples;
+no_change_ratio = no_change / total_samples;
+non_significant_decrease_ratio = non_significant_decrease / total_samples;
+slightly_significant_decrease_ratio = slightly_significant_decrease / total_samples;
+significant_decrease_ratio = significant_decrease / total_samples;
+extremely_significant_decrease_ratio = extremely_significant_decrease / total_samples;
+
+change_type = {'extremely_significant_increase', 'significant_increase', 'slightly_significant_increase', 'non_significant_increase', 'no_change', 'non_significant_decrease', 'slightly_significant_decrease', 'significant_decrease', 'extremely_significant_decrease'};
+ratios = [extremely_significant_increase_ratio, significant_increase_ratio, slightly_significant_increase_ratio, non_significant_increase_ratio, no_change_ratio, non_significant_decrease_ratio, slightly_significant_decrease_ratio, significant_decrease_ratio, extremely_significant_decrease_ratio];
+table_data = table(change_type', ratios', 'VariableNames', {'change_type', 'ratios'});
+
+
+disp(table_data);    
